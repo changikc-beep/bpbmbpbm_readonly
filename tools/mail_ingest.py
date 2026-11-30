@@ -68,7 +68,23 @@ def connect():
 
 
 def _dec(v):
-    return str(make_header(decode_header(v or ""))) if v else ""
+    """Decoded header. Korean senders often label cp949 text as euc-kr, which strict decoding rejects."""
+    if not v:
+        return ""
+    try:
+        return str(make_header(decode_header(v)))
+    except (UnicodeDecodeError, LookupError):
+        out = []
+        for part, cs in decode_header(v):
+            if isinstance(part, str):
+                out.append(part); continue
+            cs = (cs or "utf-8").lower()
+            cs = "cp949" if cs in ("euc-kr", "ks_c_5601-1987", "euc_kr") else cs
+            try:
+                out.append(part.decode(cs, "replace"))
+            except LookupError:
+                out.append(part.decode("utf-8", "replace"))
+        return "".join(out)
 
 
 # one plain word per kind for the server-side SUBJECT search (fast); KINDS regexes then filter the hits exactly
