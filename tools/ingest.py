@@ -79,6 +79,28 @@ def _latest_mail(m, kind, days=45):
             return uid, d, frm, subj
     return None
 
+def _latest_with_xlsx(m, kind, days):
+    """(mail, filename, workbook, skipped) for `kind`.
+    Replies count too when they carry an Excel file (Sungeel sends updated production files as replies), and the file
+    with the newest date in its name (…_YYYYMMDD / YYYYMMDD_…) wins, so an old file re-attached to a reply never
+    replaces a newer one. Without a date in the name the newest mail wins. Newer original mails without any Excel
+    attachment (a resend that forgot the file) are returned in `skipped` for the report."""
+    rx, skipped, cands = MI.KINDS[kind], [], []
+    for uid, d, frm, subj, _ in MI.recent(m, days):
+        if not rx.search(subj):
+            continue
+        fn, wb = _xlsx(m, uid)
+        if wb is None:
+            if not re.match(r"\s*(re|fw|fwd)\s*:", subj, re.I) and not cands:
+                skipped.append((uid, d, frm, subj))
+            continue
+        dm = re.search(r"(20\d{6})", fn or "")
+        cands.append(((dm.group(1) if dm else ""), int(uid), (uid, d, frm, subj), fn, wb))
+    if not cands:
+        return None, None, None, skipped
+    best = max(cands, key=lambda c: (c[0], c[1]))
+    return best[2], best[3], best[4], skipped
+
 def _xlsx(m, uid):
     for fn, blob in MI.attachments(m, uid):
         if fn.lower().endswith((".xlsx", ".xlsm")):
@@ -328,74 +350,86 @@ def run(kinds, write, days):
     sh = _sheet()
     print(f"IMAP {user}, 시트 {SHEET}, {'쓰기' if write else '미리보기(쓰지 않음)'}")
     if "inout" in kinds:
-        mail = _latest_mail(m, "inout", days)
-        fn, wb = _xlsx(m, mail[0])
-        print(f"\n[입출고] {mail[3]} ({mail[2]}, {mail[1][:22]}) 첨부 {fn}")
-        src = parse_inout(wb)
-        p = plan_inout(src, sh)
-        for it in p["new_in"]:
-            print(f"  + 입고 {it['row']}" + ("  <- 임시 단가" if it["temp"] else "") + ("  <- 단가 없음(쓰지 않음)" if it["price"] is None else ""))
-        for it in p["new_out"]:
-            print(f"  + 출고 {it['row']}")
-        for it in p["unknown_out"]:
-            print(f"  ? 출고처 분류 불명(쓰지 않음): {it['scrap']} {it['date']} {it['to']} {it['kg']:.0f}kg {it['doc']}")
-        try:
-            pa = plan_adj(src, sh, (re.search(r"\((\d{6})\)", mail[3]) or [None, mail[1][:10]])[1])
-        except gspread.exceptions.WorksheetNotFound:
-            pa = {"new": [], "ws": None}
-            print("  ! 재고조정 탭 없음: 원장 재고조정은 건너뜀")
-        for it in pa["new"]:
-            print(f"  + 재고조정 {it['row']}")
-        for it in pa.get("handled", []):
-            print(f"  = 재고조정 원장 {it['date']} {it['scrap']} {it['delta']:+,.0f}kg: 탭에 같은 날 {it['tab']} 있음(수동 조정으로 보고 쓰지 않음)")
-        if write and pa["new"]:
-            pa["ws"].append_rows([it["row"] for it in pa["new"]], value_input_option="USER_ENTERED")
-            print(f"  -> 재고조정 {len(pa['new'])}행 추가함")
-        for it in [x for x in src["incomplete"] if x["date"] >= "2026-10-01"]:
-            print(f"  ! 원본 중량 비어 있음(쓰지 않음): {it['scrap']} {it['date']} {it['doc']}")
-        if not (p["new_in"] or p["new_out"]):
-            print("  새 행 없음")
-        if write and (p["new_in"] or p["new_out"]):
-            ok_in = [it["row"] for it in p["new_in"] if it["price"] is not None]
-            if ok_in:
-                p["ws_in"].append_rows(ok_in, value_input_option="USER_ENTERED")
-            if p["new_out"]:
-                p["ws_out"].append_rows([it["row"] for it in p["new_out"]], value_input_option="USER_ENTERED")
-            print(f"  -> 입고 {len(ok_in)}행, 출고 {len(p['new_out'])}행 추가함")
+        mail, fn, wb, _skip = _latest_with_xlsx(m, "inout", days)
+        for s in _skip:
+            print(f"\n  ! 엑셀 첨부 없는 메일 건너뜀: {s[3].strip()} ({s[2]}, {s[1][:22]})")
+        if wb is None:
+            print(f"\n[입출고] 엑셀이 첨부된 메일 없음 (기간 안)")
+        if wb is not None:
+            print(f"\n[입출고] {mail[3]} ({mail[2]}, {mail[1][:22]}) 첨부 {fn}")
+            src = parse_inout(wb)
+            p = plan_inout(src, sh)
+            for it in p["new_in"]:
+                print(f"  + 입고 {it['row']}" + ("  <- 임시 단가" if it["temp"] else "") + ("  <- 단가 없음(쓰지 않음)" if it["price"] is None else ""))
+            for it in p["new_out"]:
+                print(f"  + 출고 {it['row']}")
+            for it in p["unknown_out"]:
+                print(f"  ? 출고처 분류 불명(쓰지 않음): {it['scrap']} {it['date']} {it['to']} {it['kg']:.0f}kg {it['doc']}")
+            try:
+                pa = plan_adj(src, sh, (re.search(r"\((\d{6})\)", mail[3]) or [None, mail[1][:10]])[1])
+            except gspread.exceptions.WorksheetNotFound:
+                pa = {"new": [], "ws": None}
+                print("  ! 재고조정 탭 없음: 원장 재고조정은 건너뜀")
+            for it in pa["new"]:
+                print(f"  + 재고조정 {it['row']}")
+            for it in pa.get("handled", []):
+                print(f"  = 재고조정 원장 {it['date']} {it['scrap']} {it['delta']:+,.0f}kg: 탭에 같은 날 {it['tab']} 있음(수동 조정으로 보고 쓰지 않음)")
+            if write and pa["new"]:
+                pa["ws"].append_rows([it["row"] for it in pa["new"]], value_input_option="USER_ENTERED")
+                print(f"  -> 재고조정 {len(pa['new'])}행 추가함")
+            for it in [x for x in src["incomplete"] if x["date"] >= "2026-10-01"]:
+                print(f"  ! 원본 중량 비어 있음(쓰지 않음): {it['scrap']} {it['date']} {it['doc']}")
+            if not (p["new_in"] or p["new_out"]):
+                print("  새 행 없음")
+            if write and (p["new_in"] or p["new_out"]):
+                ok_in = [it["row"] for it in p["new_in"] if it["price"] is not None]
+                if ok_in:
+                    p["ws_in"].append_rows(ok_in, value_input_option="USER_ENTERED")
+                if p["new_out"]:
+                    p["ws_out"].append_rows([it["row"] for it in p["new_out"]], value_input_option="USER_ENTERED")
+                print(f"  -> 입고 {len(ok_in)}행, 출고 {len(p['new_out'])}행 추가함")
     if "tolling" in kinds:
-        mail = _latest_mail(m, "tolling", max(days, 60))
-        fn, wb = _xlsx(m, mail[0])
-        tag = (re.match(r"(\d{8})", fn or "") or [None, mail[1][:10]])[1]
-        print(f"\n[생산] {mail[3].strip()} ({mail[1][:22]}) 첨부 {fn}")
-        recs = parse_tolling(wb)
-        for rc in recs:
-            if "error" not in rc and rc["output"] and abs(rc["detail_output"] - rc["output"]) > 1:
-                print(f"  ! {rc['month']} {rc['scrap']}: 합계 생산 {rc['output']:.0f} vs 상세 합 {rc['detail_output']:.0f} (확인)")
-        p = plan_tolling(recs, sh, tag)
-        for ch in p["changes"]:
-            if ch["action"] == "error":
-                print(f"  ! {ch['rec']['month']} {ch['rec']['scrap']}: {ch['rec']['error']}")
-            elif ch["action"] == "protected":
-                print(f"  = 보호(수동 조정 행, 쓰지 않음) {ch['row'][:3]} 파일 {ch['row'][3:8]} / 시트 {ch['old'][3:8]}")
-            else:
-                print(f"  {'~ 변경' if ch['action'] == 'update' else '+ 추가'} {ch['row'][:8]}" + (f"  (기존 {ch['old'][3:8]})" if ch["old"] else ""))
-        if not [c for c in p["changes"] if c["action"] in ("update", "append")]:
-            print("  바뀐 월 없음")
-        if write:
-            n = 0
+        mail, fn, wb, _skip = _latest_with_xlsx(m, "tolling", max(days, 60))
+        for s in _skip:
+            print(f"\n  ! 엑셀 첨부 없는 메일 건너뜀: {s[3].strip()} ({s[2]}, {s[1][:22]})")
+        if wb is None:
+            print(f"\n[생산] 엑셀이 첨부된 메일 없음 (기간 안)")
+        if wb is not None:
+            tag = (re.match(r"(\d{8})", fn or "") or [None, mail[1][:10]])[1]
+            print(f"\n[생산] {mail[3].strip()} ({mail[1][:22]}) 첨부 {fn}")
+            recs = parse_tolling(wb)
+            for rc in recs:
+                if "error" not in rc and rc["output"] and abs(rc["detail_output"] - rc["output"]) > 1:
+                    print(f"  ! {rc['month']} {rc['scrap']}: 합계 생산 {rc['output']:.0f} vs 상세 합 {rc['detail_output']:.0f} (확인)")
+            p = plan_tolling(recs, sh, tag)
             for ch in p["changes"]:
-                if ch["action"] == "update":
-                    p["ws"].update(range_name=f"A{ch['row_index']}:I{ch['row_index']}", values=[ch["row"]], value_input_option="USER_ENTERED"); n += 1
-                elif ch["action"] == "append":
-                    p["ws"].append_rows([ch["row"]], value_input_option="USER_ENTERED"); n += 1
-            if n:
-                print(f"  -> 생산 {n}행 반영함")
+                if ch["action"] == "error":
+                    print(f"  ! {ch['rec']['month']} {ch['rec']['scrap']}: {ch['rec']['error']}")
+                elif ch["action"] == "protected":
+                    print(f"  = 보호(수동 조정 행, 쓰지 않음) {ch['row'][:3]} 파일 {ch['row'][3:8]} / 시트 {ch['old'][3:8]}")
+                else:
+                    print(f"  {'~ 변경' if ch['action'] == 'update' else '+ 추가'} {ch['row'][:8]}" + (f"  (기존 {ch['old'][3:8]})" if ch["old"] else ""))
+            if not [c for c in p["changes"] if c["action"] in ("update", "append")]:
+                print("  바뀐 월 없음")
+            if write:
+                n = 0
+                for ch in p["changes"]:
+                    if ch["action"] == "update":
+                        p["ws"].update(range_name=f"A{ch['row_index']}:I{ch['row_index']}", values=[ch["row"]], value_input_option="USER_ENTERED"); n += 1
+                    elif ch["action"] == "append":
+                        p["ws"].append_rows([ch["row"]], value_input_option="USER_ENTERED"); n += 1
+                if n:
+                    print(f"  -> 생산 {n}행 반영함")
     if "tgl" in kinds:
-        mail = _latest_mail(m, "tgl", days)
-        fn, wb = _xlsx(m, mail[0])
-        print(f"\n[TGL 리포트] {mail[3]} ({mail[1][:22]}) 첨부 {fn} — 보고만")
-        lines = report_tgl(parse_tgl(wb), sh)
-        print("\n".join("  " + x for x in lines) if lines else "  시트와 차이 없음")
+        mail, fn, wb, _skip = _latest_with_xlsx(m, "tgl", days)
+        for s in _skip:
+            print(f"\n  ! 엑셀 첨부 없는 메일 건너뜀: {s[3].strip()} ({s[2]}, {s[1][:22]})")
+        if wb is None:
+            print(f"\n[TGL 리포트] 엑셀이 첨부된 메일 없음 (기간 안)")
+        if wb is not None:
+            print(f"\n[TGL 리포트] {mail[3]} ({mail[1][:22]}) 첨부 {fn} — 보고만")
+            lines = report_tgl(parse_tgl(wb), sh)
+            print("\n".join("  " + x for x in lines) if lines else "  시트와 차이 없음")
     if "szamla" in kinds:
         print("\n[TGL szamla] — 보고만 (PDF 금액은 직접 확인)")
         lines = report_szamla(m, sh, days)
