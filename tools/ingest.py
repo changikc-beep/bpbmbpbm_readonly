@@ -74,7 +74,7 @@ def _col(hdr, *names):
 
 def _latest_mail(m, kind, days=45):
     rx = MI.KINDS[kind]
-    for uid, d, frm, subj, _ in MI.recent(m, days):
+    for uid, d, frm, subj, _ in MI.recent(m, days, kind):
         if rx.search(subj) and not re.match(r"\s*(re|fw|fwd)\s*:", subj, re.I):
             return uid, d, frm, subj
     return None
@@ -85,21 +85,22 @@ def _latest_with_xlsx(m, kind, days):
     with the newest date in its name (…_YYYYMMDD / YYYYMMDD_…) wins, so an old file re-attached to a reply never
     replaces a newer one. Without a date in the name the newest mail wins. Newer original mails without any Excel
     attachment (a resend that forgot the file) are returned in `skipped` for the report."""
-    rx, skipped, cands = MI.KINDS[kind], [], []
-    for uid, d, frm, subj, _ in MI.recent(m, days):
-        if not rx.search(subj):
-            continue
-        fn, wb = _xlsx(m, uid)
-        if wb is None:
+    # Attachment names come from BODYSTRUCTURE (already in the header fetch), so the choice is made before any
+    # download and only the chosen mail is fetched in full.
+    skipped, cands = [], []
+    for uid, d, frm, subj, names in MI.recent(m, days, kind):
+        xl = [n for n in names if n.lower().endswith((".xlsx", ".xlsm"))]
+        if not xl:
             if not re.match(r"\s*(re|fw|fwd)\s*:", subj, re.I) and not cands:
                 skipped.append((uid, d, frm, subj))
             continue
-        dm = re.search(r"(20\d{6})", fn or "")
-        cands.append(((dm.group(1) if dm else ""), int(uid), (uid, d, frm, subj), fn, wb))
-    if not cands:
-        return None, None, None, skipped
-    best = max(cands, key=lambda c: (c[0], c[1]))
-    return best[2], best[3], best[4], skipped
+        dm = re.search(r"(20\d{6})", xl[0])
+        cands.append(((dm.group(1) if dm else ""), int(uid), (uid, d, frm, subj)))
+    for c in sorted(cands, key=lambda c: (c[0], c[1]), reverse=True):
+        fn, wb = _xlsx(m, c[2][0])
+        if wb is not None:
+            return c[2], fn, wb, skipped
+    return None, None, None, skipped
 
 def _xlsx(m, uid):
     for fn, blob in MI.attachments(m, uid):
@@ -333,7 +334,7 @@ def report_szamla(m, sh, days):
         if r and r[0].strip():
             cost[re.sub(r"-\d+$", "", r[0].strip())].append(r[11].strip() if len(r) > 11 else "")
     seen, lines = set(), []
-    for uid, d, frm, subj, _ in MI.recent(m, days):
+    for uid, d, frm, subj, _ in MI.recent(m, days, "szamla"):
         mh = re.search(r"SURRENDER\s*BL.*?(TGLHUS\d+)", subj, re.I)
         if not mh or mh.group(1) in seen:
             continue

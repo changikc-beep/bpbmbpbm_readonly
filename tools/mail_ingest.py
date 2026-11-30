@@ -67,25 +67,42 @@ def _dec(v):
     return str(make_header(decode_header(v or ""))) if v else ""
 
 
-def recent(m, days):
-    """[(uid, date, from, subject, attachment names)] for INBOX mails of the last `days`, newest first."""
+# one plain word per kind for the server-side SUBJECT search (fast); KINDS regexes then filter the hits exactly
+SEARCH_WORD = {"inout": "입출고", "tolling": "톨링", "tgl": "REPORT", "szamla": "SURRENDER", "export": "export"}
+
+
+def recent(m, days, kind=None):
+    """[(uid, date, from, subject, attachment names)] for INBOX mails of the last `days`, newest first.
+    With `kind`, the IMAP server searches the subject first, so only a handful of headers are fetched
+    (fetching all ~1,000 headers of 60 days takes over a minute on this server; the search takes 0.1 s)."""
     m.select("INBOX", readonly=True)                           # EXAMINE: read-only
     since = (date.today() - timedelta(days=days)).strftime("%d-%b-%Y")
-    typ, data = m.uid("search", None, f"(SINCE {since})")
+    if kind:
+        m.literal = SEARCH_WORD[kind].encode("utf-8")
+        typ, data = m.uid("search", "CHARSET", "UTF-8", "SINCE", since, "SUBJECT")
+    else:
+        typ, data = m.uid("search", None, f"(SINCE {since})")
     uids = data[0].split()
     out = []
     for i in range(0, len(uids), 50):
         chunk = b",".join(uids[i:i + 50])
         typ, rows = m.uid("fetch", chunk, "(BODY.PEEK[HEADER.FIELDS (SUBJECT FROM DATE)] BODYSTRUCTURE)")
+        # each mail arrives as (prefix, header literal) followed by a bytes item that holds the BODYSTRUCTURE
+        # (it comes after the literal), so the trailing item is joined to its mail before reading attachment names
+        msgs = []
         for r in rows:
-            if not isinstance(r, tuple):
-                continue
-            meta, hdr = r
+            if isinstance(r, tuple):
+                msgs.append([r[0], r[1]])
+            elif isinstance(r, bytes) and msgs:
+                msgs[-1][0] += r
+        for meta, hdr in msgs:
             uid = re.search(rb"UID (\d+)", meta).group(1).decode()
             h = email.message_from_bytes(hdr)
             names = [_dec(n.decode(errors="replace")) for n in re.findall(rb'"(?:FILENAME|NAME)" "([^"]+)"', meta, re.I)]
             out.append((uid, h.get("Date", ""), _dec(h.get("From")), _dec(h.get("Subject")), sorted(set(names))))
     out.sort(key=lambda x: int(x[0]), reverse=True)
+    if kind:
+        out = [r for r in out if KINDS[kind].search(r[3])]
     return out
 
 
@@ -119,7 +136,7 @@ def cmd_peek(args):
     m, _ = connect()
     rx = KINDS[args.kind]
     # newest original mail of the kind (replies/forwards skipped: they repeat or drop the attachment)
-    hit = next((r for r in recent(m, args.days) if rx.search(r[3]) and not re.match(r"\s*(re|fw|fwd)\s*:", r[3], re.I)), None)
+    hit = next((r for r in recent(m, args.days, args.kind) if rx.search(r[3]) and not re.match(r"\s*(re|fw|fwd)\s*:", r[3], re.I)), None)
     if not hit:
         sys.exit(f"최근 {args.days}일 '{args.kind}' 메일 없음")
     uid, d, frm, subj, _ = hit
