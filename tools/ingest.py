@@ -264,7 +264,11 @@ def parse_tolling(wb):
                "output": _num(val[ix("분말회수율") + 1]), "byprod": _num(val[ix("부산물")]), "defect": _num(val[ix("불량")])}
         # cross-check: sum of daily Output (col 5) above the totals row; weekly '소   계' rows (label in 2nd cell) excluded
         _is_sub = lambda r: any(isinstance(x, str) and "소" in x and "계" in x for x in r[:3])
-        rec["detail_output"] = sum(_num(r[5]) or 0 for r in rows[3:ti] if r and not _is_sub(r) and _num(r[5]))
+        _dsum = lambda c: sum(_num(r[c]) or 0 for r in rows[3:ti] if r and len(r) > c and not _is_sub(r) and _num(r[c]))
+        rec["detail_output"] = _dsum(5)
+        # by-product / defect weights sit in the columns after their '부산물' / '불량' labels (June 2026: the totals
+        # row said 14,888 / 2,358 while the daily rows add up to 27,659 / 5,250)
+        rec["detail_byprod"], rec["detail_defect"] = _dsum(ix("부산물") + 1), _dsum(ix("불량") + 1)
         out.append(rec)
     return out
 
@@ -322,9 +326,10 @@ def report_tgl(items, sh):
         hbl, etd, eta = r[0].strip(), _day(r[9]), _day(r[10])
         if hbl.upper().startswith("TBD") and it.get("hbl"):
             lines.append(f"{it['invoice']}: 시트 {hbl} → TGL HBL {it['hbl']} (선적/배치/컨테이너 탭 키 교체 필요)")
-        if (it.get("etd") and it["etd"] != etd) or (it.get("eta") and it["eta"] != eta):
-            lines.append(f"{it['invoice']} ({hbl}): ETD/ETA 시트 {etd or '—'} / {eta or '—'}, TGL {it.get('etd') or '—'} / {it.get('eta') or '—'}"
-                         " (MSC 기준이 우선, 확인만)")
+        # ETD/ETA follow the MSC container tracking (user rule 2026-11-30): TGL dates are never compared,
+        # only a blank sheet date is flagged so the MSC value gets looked up
+        if not etd or not eta:
+            lines.append(f"{it['invoice']} ({hbl}): 시트 ETD/ETA 비어 있음 {etd or '—'} / {eta or '—'} (MSC 조회값 입력 필요)")
     return lines
 
 def report_szamla(m, sh, days):
@@ -400,8 +405,11 @@ def run(kinds, write, days):
             print(f"\n[생산] {mail[3].strip()} ({mail[1][:22]}) 첨부 {fn}")
             recs = parse_tolling(wb)
             for rc in recs:
-                if "error" not in rc and rc["output"] and abs(rc["detail_output"] - rc["output"]) > 1:
-                    print(f"  ! {rc['month']} {rc['scrap']}: 합계 생산 {rc['output']:.0f} vs 상세 합 {rc['detail_output']:.0f} (확인)")
+                if "error" in rc:
+                    continue
+                for k, lab in (("output", "생산"), ("byprod", "부산물"), ("defect", "불량")):
+                    if (rc[k] or rc[f"detail_{k}"]) and abs(rc[f"detail_{k}"] - (rc[k] or 0)) > 1:
+                        print(f"  ! {rc['month']} {rc['scrap']}: 성일 파일 합계 {lab} {rc[k] or 0:,.0f} vs 상세 합 {rc[f'detail_{k}']:,.0f} (파일 안에서 불일치)")
             p = plan_tolling(recs, sh, tag)
             for ch in p["changes"]:
                 if ch["action"] == "error":
