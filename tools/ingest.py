@@ -228,13 +228,16 @@ def plan_adj(src, sh, mail_tag):
     ws = sh.worksheet("재고조정")
     rows = [r for r in ws.get_all_values()[1:] if len(r) > 2]
     have = {(_day(r[0]), r[1].strip(), round(_num(r[2]) or 0)) for r in rows}
-    by_day = defaultdict(list)
+    by_day, notes = defaultdict(list), defaultdict(str)
     for r in rows:
         by_day[(_day(r[0]), r[1].strip())].append(round(_num(r[2]) or 0))
+        notes[(_day(r[0]), r[1].strip())] += " " + " ".join(r[3:5])
     new, handled = [], []
     for a in src["adj"]:
         if (a["date"], a["scrap"], round(a["delta"])) in have:
             continue
+        if f"{abs(a['delta']):,.0f}" in notes.get((a["date"], a["scrap"]), ""):
+            continue      # the tab entry already explains this ledger amount (04-30 양극 −29,405 → −6,273): settled
         if by_day.get((a["date"], a["scrap"])):
             # the tab already holds a hand-reconciled entry for that day (e.g. 04-30 net of the opening-stock gap)
             handled.append({**a, "tab": by_day[(a["date"], a["scrap"])]})
@@ -269,6 +272,9 @@ def parse_tolling(wb):
         # by-product / defect weights sit in the columns after their '부산물' / '불량' labels (June 2026: the totals
         # row said 14,888 / 2,358 while the daily rows add up to 27,659 / 5,250)
         rec["detail_byprod"], rec["detail_defect"] = _dsum(ix("부산물") + 1), _dsum(ix("불량") + 1)
+        # user rule 2026-11-30: by-product and defect come from the daily rows (the totals row runs short)
+        rec["sum_byprod"], rec["sum_defect"] = rec["byprod"], rec["defect"]
+        rec["byprod"], rec["defect"] = rec["detail_byprod"], rec["detail_defect"]
         out.append(rec)
     return out
 
@@ -407,9 +413,10 @@ def run(kinds, write, days):
             for rc in recs:
                 if "error" in rc:
                     continue
-                for k, lab in (("output", "생산"), ("byprod", "부산물"), ("defect", "불량")):
-                    if (rc[k] or rc[f"detail_{k}"]) and abs(rc[f"detail_{k}"] - (rc[k] or 0)) > 1:
-                        print(f"  ! {rc['month']} {rc['scrap']}: 성일 파일 합계 {lab} {rc[k] or 0:,.0f} vs 상세 합 {rc[f'detail_{k}']:,.0f} (파일 안에서 불일치)")
+                # by-product / defect already use the daily rows; only the powder output is still taken from the
+                # totals row, so only that one is worth a warning
+                if rc["output"] and abs(rc["detail_output"] - rc["output"]) > 1:
+                    print(f"  ! {rc['month']} {rc['scrap']}: 성일 파일 합계 생산 {rc['output']:,.0f} vs 상세 합 {rc['detail_output']:,.0f} (파일 안에서 불일치)")
             p = plan_tolling(recs, sh, tag)
             for ch in p["changes"]:
                 if ch["action"] == "error":
