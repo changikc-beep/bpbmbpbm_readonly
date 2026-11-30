@@ -28,6 +28,8 @@ INDEX 탭 3열(Co Mid)을 비우고 7열(Co Low)만 넣은 행도 받는다(기�
 
 - `tools/mail_ingest.py`: 다우오피스 IMAP(`imap.daouoffice.com:993`) 읽기 전용 접속. 자격 증명은 Windows 자격 증명 관리자 `daou-imap`
   (사용자가 `cmdkey /generic:daou-imap /user:<메일 주소> /pass`로 등록). 첨부는 메모리에서만 연다(디스크 저장 시 문서 보안 프로그램이 암호화).
+  `find <단어...> [--body]`와 `read <inbox:uid|sent:uid> [--thread] [--attach] [--png <dir>]`로 아무 메일이나 검색해서 읽는다(복사/붙여넣기 대체).
+  이 서버는 검색 결과가 0건이면 기간 내 전체 메일을 돌려주고 TEXT 검색을 지원하지 않는다. `_search`가 전체 건수와 같은 결과를 0건으로 처리한다.
 - `tools/ingest.py all|inout|tolling|tgl|szamla [--write]`: 기본은 미리보기. `--write`는 입출고(입고/출고 탭 새 행)와 생산(성일 월 합계)만 쓴다.
   TGL 리포트와 szamla는 보고만 한다(HBL 키 교체는 세 탭을 같이 바꿔야 하고, ETD/ETA는 MSC 기준이 우선).
 - 월 입고 단가는 `tools/prices.json`('스크랩/출발지' 키). 같은 메일을 다시 돌려도 이미 있는 행은 건너뛴다(날짜+중량, SZ Form/서류번호로 대조).
