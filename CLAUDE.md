@@ -30,8 +30,19 @@ INDEX 탭 3열(Co Mid)을 비우고 7열(Co Low)만 넣은 행도 받는다(기�
   (사용자가 `cmdkey /generic:daou-imap /user:<메일 주소> /pass`로 등록). 첨부는 메모리에서만 연다(디스크 저장 시 문서 보안 프로그램이 암호화).
   `find <단어...> [--body]`와 `read <inbox:uid|sent:uid> [--thread] [--attach] [--png <dir>]`로 아무 메일이나 검색해서 읽는다(복사/붙여넣기 대체).
   이 서버는 검색 결과가 0건이면 기간 내 전체 메일을 돌려주고 TEXT 검색을 지원하지 않는다. `_search`가 전체 건수와 같은 결과를 0건으로 처리한다.
-- `tools/ingest.py all|inout|tolling|tgl|szamla [--write]`: 기본은 미리보기. `--write`는 입출고(입고/출고 탭 새 행)와 생산(성일 월 합계)만 쓴다.
-  TGL 리포트와 szamla는 보고만 한다(HBL 키 교체는 세 탭을 같이 바꿔야 하고, ETD/ETA는 MSC 기준이 우선).
+- `tools/ingest.py all|inout|tolling|tgl|szamla|export [--write]`: 기본은 미리보기. `--write`는 입출고(입고/출고 탭 새 행)와 생산(성일 월 합계)을 쓴다.
+  `all`은 inout, tolling, export를 돌리고, `all --write`여도 수출 선적은 쓰지 않는다. `tgl`, `szamla` 단독은 보고만 한다.
+- `tools/ingest.py export [--png <스크래치패드>] [--buyer --price --contract --processor --scrap] [--cost HBL=<EUR>@<발행일>[#번호]] [--write]` (2026-11-30):
+  1) 통관 메일(Lili/김병주 → RoyalSped, 원본만) 본문 줄 "날짜 KHEEXP-… Nettó súly … Bruttó súly … Konténerszám …"에서 선적 탭에 없는 Invoice를
+     `TBD-<끝번호>`로 선적/배치/컨테이너 세 탭에 추가한다. Invoice(USD) = net × 단가(2자리 반올림), Prov월 = 선적월−1, Final월 = 선적월, provisional.
+     매입사, 단가, 계약ID, 배치 임가공사/스크랩은 메일에 없어서 직전 선적 값을 기본으로 쓴다. 쓰기 전에 `--png`로 만든 Commercial Invoice/Packing List
+     이미지(스캔 PDF)를 읽어 대조하고, 다르면 옵션으로 지정한다. CI 수취인과 시트 매입사 이름은 다를 수 있다(POSCO-HY Clean Metal → 시트 'GSE (BM)').
+  2) 최신 TGL 리포트에 HBL이 나온 TBD 건을 `HBL`, `HBL-1`, … (Invoice 번호 순)로 세 탭 키를 한 번에 바꾼다. TGL 행의 20FT/40FT 수만큼만
+     아래 행이 같은 HBL을 물려받는다(HBL 미정 행이 앞 HBL을 물려받지 않도록).
+  3) szamla PDF도 스캔본이다. `--png`로 이미지를 읽어 net EUR과 발행일을 `--cost`로 넘기면 수출비 = net EUR ÷ HBL 행 수 × ECB(Frankfurter) 발행일 환율을
+     비어 있는 L열에만 넣고 비고(Y열)에 계산식을 남긴다. 42~46 실제 시트 값(1,981.42 / 1,980.88 / 1,968.30)과 키, 금액, 중량이 모두 재현됨을 확인했다.
+- `tools/refresh.py [--write] [--png <dir>]` ("데이터 최신화해줘"): `ingest.py all` → `sk_prices.py` → `bp_ask.py syncpreview`를 차례로 돌린다.
+  `--write`는 입출고, 생산, SK 단가만 쓴다. 수출 선적은 CI 대조 뒤 `ingest.py export --write`로 따로 쓴다.
 - `tools/sk_prices.py [--write]`: SK "양극폐기물 월별 변동단가 공유" 메일 본문 표(지수와 공장/품목별 단가, 2026-05부터 이미지가 아닌 HTML 표)를 읽어
   새 달 단가를 `prices.json`에 추가한다(기존 달은 바꾸지 않고 차이만 보고). 메일 본문 아래에 SK의 이전 메일(수정 전 표)이 인용돼 있어 처음 나온 표가 우선이다.
   SK 산식 재현: 양극/젤리롤 3개 공장 2026-01~11 66건 전부 일치(기준가 SKBM/SKOH 젤리롤 0.43, SKOH2 0.44). 셀/모듈은 2026-09에 기준가가 바뀌어 산식 대조에서 제외.
@@ -54,6 +65,8 @@ python bp_ask.py pnl --by month|quarter|buyer|hbl|processor|scrap [--year 2026] 
 python bp_ask.py stock                                                 # 원료·완제품 재고, 생산·재고 대사
 python bp_ask.py feed                                                  # 단가 계산기 Artifact용 JSON(재고·EUR/USD·반기 마진), 커넥터 calculator_feed
 python bp_ask.py tolling [--year 2026]                                 # 임가공비 분석 JSON(임가공사×제품 손익·투입kg, 재고, 월별 생산 보고), 커넥터 tolling
+python bp_ask.py syncpreview [--year 2026] [--log]                     # 시트 동기화 미리보기(저장 안 함): 앱 _sync_from_gsheets/_sync_checks로 변경, 입력 점검,
+                                                                       # 재고/손익 전→후, 입출고 원장(최신 메일, 파일일 이후 증감 제외)과 앱 창고 재고, 성일 보고 보유분 대사. 로컬 전용(시트, IMAP)
 ```
 
 - 출력 첫 줄의 `rev`·저장 시각을 답에 함께 밝힌다(데이터 기준 시점).

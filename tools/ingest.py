@@ -302,15 +302,21 @@ def plan_tolling(recs, sh, file_tag):
 # ── TGL report / szamla (report only) ───────────────────────────────────────
 def parse_tgl(wb):
     hdr, rows = _table(wb.worksheets[0], "HBL")
-    c = {k: _col(hdr, k) for k in ("HBL", "CONTAINER", "INVOICE", "ETD", "ETA", "VESSEL / VOY", "LOADING")}
-    out, last = [], {}
+    c = {k: _col(hdr, k) for k in ("HBL", "CONTAINER", "INVOICE", "ETD", "ETA", "VESSEL / VOY", "LOADING", "20FT", "40FT")}
+    out, last, left = [], {}, 0
     for r in rows:
         inv = str(r[c["INVOICE"]] or "").strip()
         if not inv.startswith("KHEEXP"):
             continue
         hbl = str(r[c["HBL"]] or "").strip()
-        if hbl and hbl != "None":       # a second container row of the same HBL leaves these cells empty
+        if hbl and hbl != "None":
             last = {"hbl": hbl, "etd": _day(r[c["ETD"]]), "eta": _day(r[c["ETA"]]), "vessel": str(r[c["VESSEL / VOY"]] or "")}
+            # the HBL row holds the container count; the next count-1 rows (HBL cell empty) belong to the same HBL
+            left = int((_num(r[c["20FT"]]) or 0) + (_num(r[c["40FT"]]) or 0)) - 1
+        elif left > 0:
+            left -= 1
+        else:
+            last = {}                   # a row without HBL beyond the group: HBL not issued yet, never inherited
         out.append({"invoice": inv, "container": str(r[c["CONTAINER"]] or ""), "loading": _day(r[c["LOADING"]]), **last})
     return out
 
@@ -356,8 +362,218 @@ def report_szamla(m, sh, days):
     return lines
 
 
+# ── 수출 선적: 통관 메일 → 선적/배치/컨테이너, TBD → HBL, szamla → 수출비 ──────────────
+# The customs mail body (Lili / 김병주 → RoyalSped) carries one line per invoice:
+#   "2026.11.11. KHEEXP-2026-46 Nettó súly: 16,073 kg Bruttó súly: 16,368 kg Konténerszám: MSMU7988497 ..."
+# Buyer and unit price are only on the scanned Commercial Invoice, so they default to the latest shipment and are
+# shown for checking against the page images (--png); --buyer/--price/... override them.
+_EXP_LINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s*(KHEEXP-\d{4}-\d+)\s+Nett[oó]\s*s[uú]ly\s*:\s*([\d.,]+)\s*kg"
+                       r"\s+Brutt[oó]\s*s[uú]ly\s*:\s*([\d.,]+)\s*kg\s+Kont[eé]nersz[aá]m\s*:\s*([A-Z]{4}\s?\d{7})", re.I)
+SHIP_COLS = 26          # 선적 tab width (A..Z)
+
+def _kg(s):
+    """'16,073' / '16.073' / '16073' -> 16073.0 (thousand separators only; weights are whole kg)."""
+    s = s.strip()
+    if re.fullmatch(r"\d{1,3}([.,]\d{3})+", s):
+        s = re.sub(r"[.,]", "", s)
+    return float(s.replace(",", "."))
+
+def _inv_set(cell):
+    """Invoice numbers in a 선적 cell: 'KHEEXP-2026-39, 40' / 'KHEEXP-2026-11~15' / 'KHEEXP-2026-11, 12, 14, 15'."""
+    out = set()
+    for mm in re.finditer(r"KHEEXP-(\d{4})-([\d,\s~\-–]+)", str(cell or "")):
+        y = mm.group(1)
+        for tok in re.split(r"\s*,\s*", mm.group(2).strip(" ,")):
+            rg = re.fullmatch(r"(\d+)\s*[~\-–]\s*(\d+)", tok)
+            if rg:
+                out.update(f"KHEEXP-{y}-{n}" for n in range(int(rg.group(1)), int(rg.group(2)) + 1))
+            elif tok.isdigit():
+                out.add(f"KHEEXP-{y}-{tok}")
+    return out
+
+def _amt(x):
+    """2 decimals without trailing zeros, like the hand-entered cells ('106970', '97342.7', '101120.43')."""
+    return f"{x:.2f}".rstrip("0").rstrip(".")
+
+def _inv_no(inv):
+    return int(inv.rsplit("-", 1)[1])
+
+def _prev_month(d):
+    y, mo = int(d[:4]), int(d[5:7]) - 1
+    return f"{y - (mo == 0)}-{(mo or 12):02d}"
+
+def _fetch_msg(m, uid):
+    import email
+    typ, rows = m.uid("fetch", uid, "(BODY.PEEK[])")
+    return email.message_from_bytes(rows[0][1])
+
+def _render_pdf(blob, png_dir, stem, dpi=110):
+    import pymupdf
+    os.makedirs(png_dir, exist_ok=True)
+    doc, paths = pymupdf.open(stream=blob, filetype="pdf"), []
+    for i, pg in enumerate(doc):
+        if i >= 8:
+            break
+        p = os.path.join(png_dir, f"{stem}_p{i + 1}.png")
+        pg.get_pixmap(dpi=dpi).save(p)
+        paths.append(p)
+    return paths
+
+def parse_export_mails(m, days):
+    """[{date, invoice, net, gross, container, uid, mail_date, sender}] from original customs mails, oldest first."""
+    out, seen = [], set()
+    for uid, d, frm, subj, names in sorted(MI.recent(m, days, "export"), key=lambda x: int(x[0])):
+        if re.match(r"\s*(re|fw|fwd)\s*:", subj, re.I) or not re.search(r"@(khenergy|kheecotech)\.co\.kr", frm, re.I):
+            continue        # RoyalSped's replies and forwards repeat the lines
+        body = MI._body(_fetch_msg(m, uid))
+        for mm in _EXP_LINE.finditer(re.sub(r"\s+", " ", body)):
+            inv = mm.group(4).upper()
+            if inv in seen:
+                continue
+            seen.add(inv)
+            out.append({"date": f"{int(mm.group(1)):04d}-{int(mm.group(2)):02d}-{int(mm.group(3)):02d}", "invoice": inv,
+                        "net": _kg(mm.group(5)), "gross": _kg(mm.group(6)), "container": mm.group(7).replace(" ", "").upper(),
+                        "uid": uid, "mail_date": d, "sender": frm, "pdfs": [n for n in names if inv.lower() in n.lower()
+                                                                            and n.lower().endswith(".pdf") and "eseti" not in n.lower()]})
+    return out
+
+def plan_export(items, sh, ov):
+    """New shipments (TBD keys) for invoices not yet in 선적, with buyer / price defaults from the latest shipment."""
+    v_s, v_b, v_c = (sh.worksheet(t).get_all_values() for t in ("선적", "배치", "컨테이너"))
+    have = set().union(*(_inv_set(r[1]) for r in v_s[1:] if len(r) > 1)) if len(v_s) > 1 else set()
+    keys = {r[0].strip() for r in v_s[1:] if r and r[0].strip()}
+    conts = {r[1].strip().upper() for r in v_c[1:] if len(r) > 1}
+    rows = [r + [""] * SHIP_COLS for r in v_s[1:] if r and r[0].strip() and _day(r[2])]
+    last = max(rows, key=lambda r: (_day(r[2]), r[0])) if rows else None
+    batch = {r[0].strip(): r + [""] * 9 for r in v_b[1:] if r and r[0].strip()}
+    lb = batch.get(last[0].strip(), [""] * 9) if last else [""] * 9
+    dflt = {"buyer": last[3].strip() if last else "", "contract": last[23].strip() if last else "",
+            "processor": lb[1].strip(), "scrap": lb[2].strip(), "price": _num(lb[6]),
+            "from": f"{last[0].strip()} ({last[1].strip()}, {_day(last[2])})" if last else "—"}
+    if dflt["price"] is None and last and _num(last[4]):
+        dflt["price"] = round(_num(last[5]) / _num(last[4]), 4)
+    pick = {k: (ov.get(k) if ov.get(k) not in (None, "") else dflt[k]) for k in ("buyer", "contract", "processor", "scrap", "price")}
+    new, skipped = [], []
+    for it in items:
+        if it["invoice"] in have:
+            continue
+        key = f"TBD-{_inv_no(it['invoice'])}"
+        if key in keys:
+            skipped.append((it, f"키 {key} 이미 있음")); continue
+        if it["container"] in conts:
+            skipped.append((it, f"컨테이너 {it['container']} 이미 컨테이너 탭에 있음(Invoice No 확인)")); continue
+        p = pick["price"]
+        usd = round(it["net"] * p, 2) if p else None
+        note = (f"통관 메일 {it['date']} 자동 입력(ingest.py export): 컨테이너 {it['container']}, gross {it['gross']:,.0f} kg, "
+                f"단가 {p:g}" if p else f"통관 메일 {it['date']} 자동 입력(ingest.py export): 컨테이너 {it['container']}")
+        ship = [key, it["invoice"], it["date"], pick["buyer"], f"{it['net']:.0f}", "" if usd is None else _amt(usd),
+                _prev_month(it["date"]), it["date"][:7], "provisional"] + [""] * 14 + [pick["contract"], note, ""]
+        bat = [key, pick["processor"], pick["scrap"], "", f"{it['net']:.0f}", "", "" if p is None else f"{p:g}", "",
+               f"{it['invoice']}, 투입 미기재(성일 생산 회수율로 역산)"]
+        con = [key, it["container"], f"{it['net']:.0f}", "" if usd is None else _amt(usd), "", "", ""]
+        new.append({**it, "key": key, "usd": usd, "ship": ship, "batch": bat, "cont": con})
+    missing = [k for k in ("buyer", "price", "processor", "scrap") if pick[k] in (None, "")]
+    return {"new": new, "skipped": skipped, "pick": pick, "dflt": dflt, "missing": missing,
+            "overridden": [k for k in ("buyer", "contract", "processor", "scrap", "price") if ov.get(k) not in (None, "")]}
+
+def plan_hbl_swap(tgl_items, sh):
+    """TBD-<n> keys whose invoice now has an HBL in the TGL report -> HBL / HBL-1 / … (one row per invoice)."""
+    v_s = sh.worksheet("선적").get_all_values()
+    keys = [r[0].strip() for r in v_s[1:] if r and r[0].strip()]
+    tbd = {r[1].strip().upper(): r[0].strip() for r in v_s[1:] if len(r) > 1 and r[0].strip().upper().startswith("TBD")}
+    by_hbl = defaultdict(list)
+    for it in tgl_items:
+        if it.get("hbl") and it["invoice"].upper() in tbd:
+            by_hbl[it["hbl"]].append(it["invoice"].upper())
+    swaps = []
+    for hbl, invs in sorted(by_hbl.items()):
+        used = {k for k in keys if re.sub(r"-\d+$", "", k) == hbl}
+        free = (f"{hbl}" if i == 0 else f"{hbl}-{i}" for i in range(50))
+        for inv in sorted(invs, key=_inv_no):
+            new = next(k for k in free if k not in used)
+            used.add(new)
+            swaps.append({"invoice": inv, "old": tbd[inv], "new": new})
+    return swaps
+
+def apply_hbl_swap(sh, swaps, tag):
+    """Rename the key in column A of 선적 / 배치 / 컨테이너 (the app matches the shipment by date + buyer + weight)."""
+    done = defaultdict(int)
+    mp = {s["old"]: s["new"] for s in swaps}
+    for t in ("선적", "배치", "컨테이너"):
+        ws = sh.worksheet(t)
+        v = ws.get_all_values()
+        upd = []
+        for i, r in enumerate(v[1:], start=2):
+            if r and r[0].strip() in mp:
+                upd.append({"range": f"A{i}", "values": [[mp[r[0].strip()]]]})
+                if t == "선적" and len(r) > 24:
+                    note = r[24].strip()
+                    upd.append({"range": f"Y{i}", "values": [[(note + " / " if note else "") + f"HBL {mp[r[0].strip()]}(TGL 리포트 {tag})"]]})
+                done[t] += 1
+        if upd:
+            ws.batch_update(upd, value_input_option="USER_ENTERED")
+    return dict(done)
+
+def _ecb(day):
+    """(rate date, EUR/USD) from Frankfurter (ECB reference rate; the last business day for weekends/holidays)."""
+    import requests
+    r = requests.get(f"https://api.frankfurter.dev/v1/{day}?base=EUR&symbols=USD", timeout=10)
+    r.raise_for_status()
+    j = r.json()
+    return j["date"], round(float(j["rates"]["USD"]), 4)
+
+def plan_costs(sh, costs):
+    """--cost HBL=<net EUR>@<issue date>[#szamla no] -> 수출비 (USD per container) for the rows of that HBL."""
+    v = sh.worksheet("선적").get_all_values()
+    out = []
+    for spec in costs:
+        mm = re.fullmatch(r"\s*([A-Z0-9]+)\s*=\s*([\d.,]+)\s*@\s*(\d{4}-\d{2}-\d{2})\s*(?:#\s*(\S+))?\s*", spec, re.I)
+        if not mm:
+            out.append({"error": f"형식 오류 '{spec}' (예: TGLHUS26110005=1800@2026-11-25#TH26/002476)"}); continue
+        hbl, eur, day, no = mm.group(1).upper(), float(mm.group(2).replace(",", "")), mm.group(3), mm.group(4) or ""
+        rows = [(i, r + [""] * SHIP_COLS) for i, r in enumerate(v[1:], start=2) if r and re.sub(r"-\d+$", "", r[0].strip()) == hbl]
+        if not rows:
+            out.append({"error": f"{hbl}: 선적 탭에 없음"}); continue
+        rd, rate = _ecb(day)
+        n = len(rows)
+        per_eur = round(eur / n, 2)
+        usd = round(per_eur * rate, 2)
+        note = (f"수출비 TGL szamla {no + ' ' if no else ''}net EUR {eur:,.2f}" + (f" / {n} = EUR {per_eur:,.2f}" if n > 1 else "")
+                + f" x ECB {rd} {rate} = USD {usd:,.2f} (VAT 27% 별도)")
+        out.append({"hbl": hbl, "eur": eur, "n": n, "rate": rate, "rate_date": rd, "usd": usd, "note": note,
+                    "rows": [(i, r[0].strip(), r[11].strip(), r[24].strip()) for i, r in rows]})
+    return out
+
+def apply_costs(sh, plans):
+    ws, upd, n = sh.worksheet("선적"), [], 0
+    for p in plans:
+        for i, key, cur, note in p.get("rows", []):
+            if cur:
+                continue                    # an export cost already in the sheet is never overwritten
+            upd += [{"range": f"L{i}", "values": [[_amt(p["usd"])]]},
+                    {"range": f"Y{i}", "values": [[(note + " / " if note else "") + p["note"]]]}]
+            n += 1
+    if upd:
+        ws.batch_update(upd, value_input_option="USER_ENTERED")
+    return n
+
+def szamla_pdfs(m, sh, days, png_dir):
+    """Page images of the TGL szamla PDFs for HBLs whose 수출비 is still empty (scanned: Claude reads the net EUR)."""
+    v = sh.worksheet("선적").get_all_values()
+    empty = {re.sub(r"-\d+$", "", r[0].strip()) for r in v[1:] if r and r[0].strip() and not (r + [""] * 12)[11].strip()}
+    out = {}
+    for uid, d, frm, subj, names in MI.recent(m, days, "szamla"):
+        for n in names:
+            mh = re.match(r"SZAMLA_(TGLHUS\d+)", n, re.I)
+            if mh and mh.group(1).upper() in empty and mh.group(1).upper() not in out:
+                blob = next((b for fn, b in MI.attachments(m, uid) if fn == n), None)
+                if blob:
+                    out[mh.group(1).upper()] = _render_pdf(blob, png_dir, f"szamla_{mh.group(1)}", dpi=130)
+    return out
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────
-def run(kinds, write, days):
+def run(kinds, write, days, opts=None):
     m, user = MI.connect()
     sh = _sheet()
     print(f"IMAP {user}, 시트 {SHEET}, {'쓰기' if write else '미리보기(쓰지 않음)'}")
@@ -446,17 +662,102 @@ def run(kinds, write, days):
             print(f"\n[TGL 리포트] {mail[3]} ({mail[1][:22]}) 첨부 {fn} — 보고만")
             lines = report_tgl(parse_tgl(wb), sh)
             print("\n".join("  " + x for x in lines) if lines else "  시트와 차이 없음")
-    if "szamla" in kinds:
+    if "szamla" in kinds and "export" not in kinds:
         print("\n[TGL szamla] — 보고만 (PDF 금액은 직접 확인)")
         lines = report_szamla(m, sh, days)
         print("\n".join("  " + x for x in lines) if lines else "  최근 szamla 메일 없음")
+    if "export" in kinds:
+        # 'all --write' writes only in/out and production: new shipments carry guessed buyer / price and are written
+        # only by an explicit 'export --write' after the Commercial Invoice check
+        _ex_write = write and not (opts or {}).get("from_all")
+        if write and not _ex_write:
+            print("\n(수출 선적은 'all'에서 미리보기만. 쓰려면 'export --write')")
+        run_export(m, sh, _ex_write, max(days, 45), opts or {})
     m.logout()
+
+
+def run_export(m, sh, write, days, o):
+    png = o.get("png")
+    # 1) new shipments from the customs mails
+    items = parse_export_mails(m, days)
+    p = plan_export(items, sh, o)
+    print(f"\n[수출 선적] 통관 메일 {len(items)}건(최근 {days}일)")
+    if p["new"]:
+        pk, df = p["pick"], p["dflt"]
+        src = lambda k: "지정" if k in p["overridden"] else f"직전 선적 {df['from']}"
+        print(f"  매입사 {pk['buyer'] or '—'} [{src('buyer')}], 단가 {pk['price'] if pk['price'] is not None else '—'} [{src('price')}], "
+              f"계약 {pk['contract'] or '—'} [{src('contract')}], 배치 {pk['processor'] or '—'}/{pk['scrap'] or '—'} [{src('processor')}]")
+        print("  ! 매입사, 단가는 Commercial Invoice(스캔 PDF)와 대조한 뒤 쓴다. 다르면 --buyer/--price/--contract/--scrap로 지정.")
+    for it in p["new"]:
+        print(f"  + 선적 {it['ship'][:9]}")
+        print(f"    배치 {it['batch'][:7]} / 컨테이너 {it['cont'][:4]}")
+        if png:
+            for fn, blob in MI.attachments(m, it["uid"]):
+                if fn in it["pdfs"]:
+                    paths = _render_pdf(blob, png, it["invoice"])
+                    print(f"    페이지 이미지 {len(paths)}장: {paths[0]} …")
+    for it, why in p["skipped"]:
+        print(f"  ? {it['invoice']} 건너뜀: {why}")
+    if not p["new"]:
+        print("  새 선적 없음")
+    if write and p["new"]:
+        if p["missing"]:
+            print(f"  ! 값이 비어 쓰지 않음: {', '.join(p['missing'])} (옵션으로 지정)")
+        else:
+            for t, k in (("선적", "ship"), ("배치", "batch"), ("컨테이너", "cont")):
+                sh.worksheet(t).append_rows([it[k] for it in p["new"]], value_input_option="USER_ENTERED")
+            print(f"  -> 선적/배치/컨테이너 각 {len(p['new'])}행 추가함 (키 {', '.join(it['key'] for it in p['new'])})")
+    # 2) TBD -> HBL from the latest TGL report
+    mail, fn, wb, _skip = _latest_with_xlsx(m, "tgl", 30)
+    if wb is not None:
+        tag = (re.search(r"REPORT\s*(\d{4})", mail[3], re.I) or [None, mail[1][:16]])[1]
+        tgl = parse_tgl(wb)
+        swaps = plan_hbl_swap(tgl, sh)
+        print(f"\n[HBL 키 교체] TGL 리포트 {tag}")
+        for s in swaps:
+            print(f"  ~ {s['invoice']}: {s['old']} → {s['new']}")
+        if not swaps:
+            print("  바꿀 TBD 없음")
+        if write and swaps:
+            print(f"  -> {apply_hbl_swap(sh, swaps, tag)} 행 키 교체함")
+        for x in report_tgl(tgl, sh):
+            if "키 교체" not in x:
+                print("  " + x)
+    # 3) export costs
+    print("\n[수출비 szamla]")
+    for x in report_szamla(m, sh, days):
+        print("  " + x)
+    if png:
+        for hbl, paths in szamla_pdfs(m, sh, days, png).items():
+            print(f"  {hbl} szamla 이미지: {paths[0]}  (net EUR, 발행일 읽고 --cost {hbl}=<EUR>@<YYYY-MM-DD>#<번호>)")
+    plans = plan_costs(sh, o.get("cost") or [])
+    for c in plans:
+        if "error" in c:
+            print(f"  ! {c['error']}"); continue
+        for i, key, cur, _ in c["rows"]:
+            print(f"  {'= 이미 입력' if cur else '+ 수출비'} {key}: {cur or c['usd']:}  ({c['note']})")
+    if write and plans:
+        n = apply_costs(sh, plans)
+        if n:
+            print(f"  -> 수출비 {n}행 입력함")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("kind", choices=["all", "inout", "tolling", "tgl", "szamla"])
-    ap.add_argument("--write", action="store_true", help="입출고/생산을 시트에 반영 (TGL/szamla는 항상 보고만)")
+    ap.add_argument("kind", choices=["all", "inout", "tolling", "tgl", "szamla", "export"])
+    ap.add_argument("--write", action="store_true", help="입출고/생산/수출 선적을 시트에 반영 (tgl/szamla 단독은 항상 보고만)")
     ap.add_argument("--days", type=int, default=30)
+    g = ap.add_argument_group("export")
+    g.add_argument("--png", help="스캔 PDF(Commercial Invoice, szamla) 페이지 이미지를 저장할 폴더(스크래치패드)")
+    g.add_argument("--buyer", help="새 선적 매입사(예: 'GSE (BM)'), 기본: 직전 선적")
+    g.add_argument("--price", type=float, help="새 선적 단가 USD/kg, 기본: 직전 선적 배치 단가")
+    g.add_argument("--contract", help="계약ID, 기본: 직전 선적")
+    g.add_argument("--processor", help="배치 임가공사, 기본: 직전 선적")
+    g.add_argument("--scrap", help="배치 스크랩유형(양극/젤리롤), 기본: 직전 선적")
+    g.add_argument("--cost", action="append", help="수출비: HBL=<net EUR>@<szamla 발행일>[#번호], 여러 번 가능")
     a = ap.parse_args()
-    run(["inout", "tolling", "tgl", "szamla"] if a.kind == "all" else [a.kind], a.write, a.days)
+    opts = {k: getattr(a, k) for k in ("png", "buyer", "price", "contract", "processor", "scrap", "cost")}
+    opts["from_all"] = a.kind == "all"
+    # 'all' previews everything; export replaces the separate tgl/szamla reports (it prints them itself)
+    kinds = ["inout", "tolling", "export"] if a.kind == "all" else [a.kind]
+    run(kinds, a.write, a.days, opts)

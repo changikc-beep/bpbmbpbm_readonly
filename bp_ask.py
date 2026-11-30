@@ -264,6 +264,125 @@ def cmd_tolling(cfg, a):
                       "monthly": monthly}, ensure_ascii=False))
 
 
+def _ledger_stock():
+    """{scrap name: (date, kg)} closing balance of the CF / JR stock ledger in the latest 입출고 mail (local only:
+    IMAP credential + tools/ingest.py)."""
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import ingest as I, mail_ingest as MI
+    m, _ = MI.connect()
+    try:
+        mail, fn, wb, _skip = I._latest_with_xlsx(m, "inout", 30)
+    finally:
+        m.logout()
+    if wb is None:
+        return None, {}
+    out = {}
+    for code, scrap in {**I.SCRAP, "Cell": "셀", "Mod": "모듈"}.items():
+        if f"{code} 재고원장" not in wb.sheetnames:
+            continue
+        last = None
+        for r in wb[f"{code} 재고원장"].iter_rows(values_only=True):
+            d = I._day(r[1]) if len(r) > 9 else ""
+            if d and isinstance(r[9], (int, float)):
+                last = (d, float(r[9]))       # column J: 합계 (kg) after that line
+        if last:
+            out[scrap] = last
+    return fn, out
+
+
+def cmd_syncpreview(cfg, a):
+    """What the app's '시트 동기화' would change, run on a copy (nothing is saved): the app's own sync and checks,
+    input checks, stock / P&L before → after, and the stock ledger and Sungeel holdings next to the app stock."""
+    import copy, gspread
+    F["_gsheet_connect"] = lambda: gspread.service_account(filename=R.CREDS)
+    F["_fx_autofill"] = R.T._FX_AUTOFILL            # smoke_test stubs it out; the preview wants the real ECB rates
+    before, after = copy.deepcopy(cfg), copy.deepcopy(cfg)
+    ok, msg = F["_sync_from_gsheets"](after)
+    if not ok:
+        print(f"동기화 미리보기 실패: {msg}"); return
+    for k in F["_OBSOLETE_CFG_KEYS"]:
+        after.pop(k, None)
+    print("[동기화 미리보기] 저장하지 않음. 앱의 '시트 동기화'와 같은 계산")
+    checks = F["_sync_checks"](before, after)
+    for lv, tx in checks:
+        print(f"  {lv}: {tx}")
+    if not checks:
+        print("  변경 없음")
+    dq = F["_data_quality"](after)
+    lbl = {"no_price_in": "입고 단가 없음", "no_price_sale": "직접판매 단가 없음", "dup_in": "입고 중복 의심",
+           "dup_out": "출고 중복 의심", "tbd_old": "TBD 임시 HBL 경과"}
+    bad = [(lbl[k], v) for k, v in dq.items() if v]
+    print("\n[입력 점검] " + ("이상 없음" if not bad else ""))
+    for k, v in bad:
+        print(f"  ! {k} {len(v)}건: {F['_short_list'](v)}")
+
+    def stock(c):
+        out = {}
+        for sc in c["scrap_types"]:
+            _, _, rem = F["_fifo_lot_trace"](c, sc["id"])
+            out[sc["name"]] = (sum(l.get("remain", 0) for l in rem), F["_at_processor_raw_kg"](c, sc["id"]),
+                               F["_finished_goods_kg"](c, sc["id"]))
+        return out
+    sb, sa = stock(before), stock(after)
+    print("\n[재고 전 → 후] kg")
+    rows = []
+    for name in sa:
+        b, x = sb.get(name, (0, 0, 0)), sa[name]
+        if any(x) or any(b):
+            rows.append({"스크랩": name, **{h: f"{b[i]:,.0f} → {x[i]:,.0f}" if round(b[i]) != round(x[i]) else f"{x[i]:,.0f}"
+                                           for i, h in enumerate(("창고 원료", "임가공사 보유", "완제품"))}})
+    table(rows, [("스크랩", "스크랩"), ("창고 원료", "창고 원료"), ("임가공사 보유", "임가공사 보유"), ("완제품", "완제품")])
+
+    def pl(c):
+        rows_ = F["_batch_pnl_rows"](c, F["_pnl_context"](c))
+        agg = F["_pnl_agg"]([x for x in rows_ if x["month"][:4] == str(a.year)], lambda x: "t").get("t")
+        if not agg:
+            return 0.0, 0.0
+        return agg["bp"], agg["bp"] - agg["raw"] - agg["pf"] - agg["eu"] - agg["stor"]
+    (rb, pb), (ra, pa) = pl(before), pl(after)
+    print(f"\n[{a.year} 손익 전 → 후] 매출 {usd(rb)} → {usd(ra)} ({usd(ra - rb)}), 실질손익 {usd(pb)} → {usd(pa)} ({usd(pa - pb)})")
+
+    print("\n[재고 대사] 원장(입출고 메일) / 앱 창고(동기화 후)")
+    try:
+        fn, led = _ledger_stock()
+    except Exception as e:
+        fn, led = None, {}
+        print(f"  ! 원장 읽기 실패: {e}")
+    if fn:
+        print(f"  원장 파일 {fn}")
+    import re as _re
+    asof = (lambda mm: f"{mm.group(1)}-{mm.group(2)}-{mm.group(3)}" if mm else None)(_re.search(r"(20\d\d)(\d\d)(\d\d)", fn or ""))
+    sid_ = {s["name"]: s["id"] for s in after["scrap_types"]}
+    for name, (d, kg) in led.items():
+        app_kg = sa.get(name, (0, 0, 0))[0]
+        # movements the app already has but the ledger file (dated in its name) cannot: taken back out for the match
+        late = 0.0
+        if asof and name in sid_:
+            s_id = sid_[name]
+            late += sum(float(p.get("quantity_kg") or 0) for p in (after.get("raw_material_inventory") or {}).get(s_id, {}).get("purchases", [])
+                        if (p.get("date") or "") > asof)
+            late -= sum(float(x.get("quantity_kg") or 0) for x in after.get("dispatch_records", []) + after.get("direct_sales", [])
+                        if x.get("scrap_type_id") == s_id and (x.get("date") or "") > asof)
+            late -= sum(float(x.get("quantity_kg") or 0) for x in after.get("stock_adjustments", [])
+                        if x.get("scrap_type_id") == s_id and (x.get("date") or "") > asof)       # + = decrease
+        cmp_kg = app_kg - late
+        diff = cmp_kg - kg
+        print(f"  {name}: 원장 {kg:,.0f} (마지막 줄 {d}) / 앱 {app_kg:,.0f}"
+              + (f" (파일일 {asof} 이후 증감 {late:+,.0f} 빼면 {cmp_kg:,.0f})" if abs(late) >= 1 else "")
+              + ("  일치" if abs(diff) < 1 else f"  차이 {diff:+,.0f}"))
+    print("\n[임가공사 보유] 성일 보고(입고 − 투입) / 앱(당사 출고 − 투입)")
+    sid = {s["name"]: s["id"] for s in after["scrap_types"]}
+    pid = {p["name"]: p["id"] for p in after.get("processors", [])}
+    for r in F["_production_recon"](after):
+        rep = float(r["임가공사 입고"]) - float(r["투입"])
+        app_kg = F["_at_processor_raw_kg"](after, sid.get(r["스크랩"]), pid.get(r["임가공사"]))
+        diff = app_kg - rep
+        print(f"  {r['임가공사']} {r['스크랩']} (자료 {r['자료 기준월']}): 보고 {rep:,.0f} / 앱 {app_kg:,.0f}"
+              + ("  일치" if abs(diff) < 1 else f"  차이 {diff:+,.0f} (운송 중 또는 계량차)"))
+    if a.log:
+        print("\n[동기화 로그]\n" + msg)
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="bp_ask", description="BP/BM 앱 데이터 질의 (읽기 전용)", exit_on_error=False)
     sp = p.add_subparsers(dest="cmd", required=True)
@@ -278,6 +397,7 @@ def build_parser():
     s = sp.add_parser("feed"); s.add_argument("--product", choices=["BP", "BM"])
     s.add_argument("--product-kg", type=float); s.add_argument("--conv", type=float)
     s = sp.add_parser("tolling"); s.add_argument("--year", type=int)
+    s = sp.add_parser("syncpreview"); s.add_argument("--year", type=int, default=F["_today"]().year); s.add_argument("--log", action="store_true")
     return p
 
 
