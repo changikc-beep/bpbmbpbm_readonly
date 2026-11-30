@@ -32,6 +32,11 @@ INDEX 탭 3열(Co Mid)을 비우고 7열(Co Low)만 넣은 행도 받는다(기�
   이 서버는 검색 결과가 0건이면 기간 내 전체 메일을 돌려주고 TEXT 검색을 지원하지 않는다. `_search`가 전체 건수와 같은 결과를 0건으로 처리한다.
 - `tools/ingest.py all|inout|tolling|tgl|szamla [--write]`: 기본은 미리보기. `--write`는 입출고(입고/출고 탭 새 행)와 생산(성일 월 합계)만 쓴다.
   TGL 리포트와 szamla는 보고만 한다(HBL 키 교체는 세 탭을 같이 바꿔야 하고, ETD/ETA는 MSC 기준이 우선).
+- `tools/sk_prices.py [--write]`: SK "양극폐기물 월별 변동단가 공유" 메일 본문 표(지수와 공장/품목별 단가, 2026-05부터 이미지가 아닌 HTML 표)를 읽어
+  새 달 단가를 `prices.json`에 추가한다(기존 달은 바꾸지 않고 차이만 보고). 메일 본문 아래에 SK의 이전 메일(수정 전 표)이 인용돼 있어 처음 나온 표가 우선이다.
+  SK 산식 재현: 양극/젤리롤 3개 공장 2026-01~11 66건 전부 일치(기준가 SKBM/SKOH 젤리롤 0.43, SKOH2 0.44). 셀/모듈은 2026-09에 기준가가 바뀌어 산식 대조에서 제외.
+- `tools/weekly_review.py [--from --to]`: 주간 업무 정리용 원자료(보낸 메일, 받은 스레드, 나에게 직접 온 미회신 메일, Aside 10분 활동 요약). 쓰기 없음.
+- 월간보고 `Desktop\월간보고\mr_extract.py <코드> --mail --app-settlement`가 `mail_ingest`, `sk_prices`, `tests/regression_live.load_live`를 가져다 쓴다. 함수 이름을 바꿀 때 같이 확인한다.
 - 월 입고 단가는 `tools/prices.json`('스크랩/출발지' 키). 같은 메일을 다시 돌려도 이미 있는 행은 건너뛴다(날짜+중량, SZ Form/서류번호로 대조).
 
 ## 데이터 질문에 답하는 법
