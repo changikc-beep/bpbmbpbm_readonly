@@ -30,6 +30,7 @@ KINDS = {
     "tgl":     re.compile(r"KHE\s*REPORT", re.I),
     "szamla":  re.compile(r"SURRENDER\s*BL", re.I),
     "export":  re.compile(r"export", re.I),
+    "skprice": re.compile(r"양극폐기물 월별 변동단가"),
 }
 
 
@@ -88,7 +89,8 @@ def _dec(v):
 
 
 # one plain word per kind for the server-side SUBJECT search (fast); KINDS regexes then filter the hits exactly
-SEARCH_WORD = {"inout": "입출고", "tolling": "톨링", "tgl": "REPORT", "szamla": "SURRENDER", "export": "export"}
+SEARCH_WORD = {"inout": "입출고", "tolling": "톨링", "tgl": "REPORT", "szamla": "SURRENDER", "export": "export",
+               "skprice": "변동단가"}
 
 
 def recent(m, days, kind=None):
@@ -372,6 +374,34 @@ def cmd_read(args):
                     print(t)
         print()
     m.logout()
+
+
+def mark_read(m, folder, uids):
+    """Set the \\Seen flag (the only write this module does): routine data mails the scripts already took into
+    the sheet need not be opened by the user. Undo in webmail with '안읽음'."""
+    uids = [str(u) for u in uids]
+    if not uids:
+        return 0
+    m.select(FOLDERS[folder])                                   # read-write for this one STORE
+    m.uid("store", ",".join(uids), "+FLAGS", "(\\Seen)")
+    m.select(FOLDERS[folder], readonly=True)
+    return len(uids)
+
+
+def unread_of_kind(m, kind, upto_uid, replies=False):
+    """Unread INBOX mails of a routine kind up to (and including) the mail a script just processed."""
+    m.select("INBOX", readonly=True)
+    uids = m.uid("search", None, "UNSEEN")[1][0].split()
+    rows = _headers(m, "inbox", uids) if uids else []
+    out = []
+    for mid, dt, frm, to, subj, names in rows:
+        uid = int(mid.split(":")[1])
+        if uid > int(upto_uid) or not KINDS[kind].search(subj):
+            continue
+        if not replies and re.match(r"\s*(re|fw|fwd)\s*:", subj, re.I):
+            continue
+        out.append((uid, subj.strip()))
+    return out
 
 
 def cmd_test(args):

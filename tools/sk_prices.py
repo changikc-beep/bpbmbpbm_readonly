@@ -6,7 +6,8 @@ Since 2026-05 SK sends the tables in the HTML body (the image is only a header s
     py -V:3.12 tools\\sk_prices.py --write         # add the new month to prices.json (existing months are never changed)
     py -V:3.12 tools\\sk_prices.py --json out.json # full parsed table (all months) for the monthly report
 
-prices.json keys: 양극/SKI = SKOH2 Cathode Foil, 양극/SKBM = SKBM Cathode Foil, 젤리롤/SKBM = SKBM Jelly Roll.
+prices.json keys: 양극/SKI = SKOH2 Cathode Foil, 양극/SKBM = SKBM Cathode Foil, 젤리롤/SKBM = SKBM Jelly Roll,
+젤리롤/SKI = SKOH2 Jelly Roll.
 Formula check (memory scrap-purchase-pricing): A x [Ni%·Ni + Co%·Co + Li%·5.323·Li2CO3](M-1) / [same](base month).
 """
 import argparse, email, json, os, re, sys
@@ -17,7 +18,8 @@ sys.path.insert(0, _HERE)
 import mail_ingest as MI
 
 PRICES_FILE = os.path.join(_HERE, "prices.json")
-KEYS = {("SKOH2", "Cathode Foil"): "양극/SKI", ("SKBM", "Cathode Foil"): "양극/SKBM", ("SKBM", "Jelly Roll"): "젤리롤/SKBM"}
+KEYS = {("SKOH2", "Cathode Foil"): "양극/SKI", ("SKBM", "Cathode Foil"): "양극/SKBM", ("SKBM", "Jelly Roll"): "젤리롤/SKBM",
+        ("SKOH2", "Jelly Roll"): "젤리롤/SKI"}   # SKI jelly roll arrives too (2026-09-03, 2026-12-04)
 LI_FACTOR = 5.323                     # Li -> Li2CO3
 
 
@@ -137,6 +139,11 @@ def main():
     a = ap.parse_args()
     m, _ = MI.connect()
     mid, dt, subj, d = latest(m, a.days)
+    if a.write and mid:                    # the user need not open SK's routine price mail (2026-12-03)
+        hits = MI.unread_of_kind(m, "skprice", mid.split(":")[1])
+        if hits:
+            MI.mark_read(m, "inbox", [u for u, _ in hits])
+            print(f"  -> 읽음 처리 {len(hits)}통")
     m.logout()
     if not d:
         sys.exit(f"최근 {a.days}일 SK 변동단가 메일 없음 (또는 본문 표 없음)")

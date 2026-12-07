@@ -113,9 +113,115 @@ def _sheet():
 
 
 # ── 입출고 ──────────────────────────────────────────────────────────────────
+def _ledger_desc(wb, name):
+    """{date: [description, ...]} from a '재고원장' sheet (date in column B, description in column C)."""
+    out = defaultdict(list)
+    if name not in wb.sheetnames:
+        return out
+    for r in wb[name].iter_rows(values_only=True):
+        if len(r) > 2 and isinstance(r[1], (datetime, date)) and r[2] not in (None, ""):
+            out[_day(r[1])].append(str(r[2]).strip())
+    return out
+
+
+# ledger descriptions -> the 출고처 name the sheet's earlier rows use
+_LEDGER_TO = ((r"성일|sungeel", "Sungeel"), (r"모니퍼|monifer", "MONIFER"), (r"granul", "Granuline"), (r"isbm|is eco", "ISBM"))
+
+
+def _to_from_ledger(descs):
+    hits = {to for d in descs for rx, to in _LEDGER_TO if re.search(rx, d, re.I)}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def parse_cellmod(wb):
+    """Cell and Module movements of the logistics workbook for the 셀·모듈 tab: {'in','out','adj'} per 품목."""
+    res = {"in": [], "out": [], "adj": []}
+    for code, item in (("Cell", "셀"), ("Mod", "모듈")):
+        if f"{code} 입고" not in wb.sheetnames:
+            continue
+        hdr, rows = _table(wb[f"{code} 입고"], "하역일")
+        c_org, c_det, c_kg, c_pl, c_sz, c_day = (_col(hdr, "출발지"), _col(hdr, "발주일"), _col(hdr, "중량*", "SK 기준 중량 (kg)"),
+                                                 _col(hdr, "Pallets", "Ton Bag"), _col(hdr, "SZ Form No."), _col(hdr, "하역일"))
+        for r in rows:
+            d, kg, org = _day(r[c_day]), _num(r[c_kg]), str(r[c_org] or "").strip()
+            if not d or not kg:
+                continue
+            if org == "+":
+                res["adj"].append({"scrap": item, "date": d, "delta": kg, "src": f"{code} 입고"})
+                continue
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9 #]*", org):
+                continue
+            det = str(r[c_det] or "").strip()
+            res["in"].append({"item": item, "date": d, "kg": kg, "pallets": _num(r[c_pl]), "doc": str(r[c_sz] or "").strip(),
+                              "origin": org, "detail": det if det not in ("", "None") and not _day(det) else ""})
+        ledger = _ledger_desc(wb, f"{code} 재고원장")
+        hdr, rows = _table(wb[f"{code} 출고"], "출고일")
+        c_to, c_no, c_prod, c_day = _col(hdr, "출고처"), _col(hdr, "#"), _col(hdr, "제품"), _col(hdr, "출고일")
+        c_kg, c_gr, c_pl = _col(hdr, "중량_net(kg)"), _col(hdr, "중량_gross(kg)"), _col(hdr, "Pallets")
+        c_pr, c_doc = _col(hdr, "단가 (USD)", "단가"), _col(hdr, "서류번호")
+        for r in rows:
+            d, kg, to = _day(r[c_day]), _num(r[c_kg]), str(r[c_to] or "").strip()
+            if not d or not kg:
+                continue
+            if any(str(x or "").strip() == "+" for x in r[:4]) or "재고조정" in str(r[c_prod] or ""):
+                res["adj"].append({"scrap": item, "date": d, "delta": -kg, "src": f"{code} 출고"})
+                continue
+            if to in ("", "None"):
+                to = _to_from_ledger(ledger.get(d, [])) or ""
+            desc = next((x for x in ledger.get(d, []) if re.search(r"항차|#", x)), "")
+            res["out"].append({"item": item, "date": d, "kg": kg, "to": to, "no": str(r[c_no] or "").strip(),
+                               "prod": str(r[c_prod] or "").strip(), "gross": _num(r[c_gr]), "pallets": _num(r[c_pl]),
+                               "price": _num(r[c_pr]), "doc": str(r[c_doc] or "").strip().replace("\xa0", ""), "desc": desc})
+    return res
+
+
+def plan_cellmod(src, sh):
+    """New 셀·모듈 tab rows (matched on 품목 + date + kg + 구분, or the document number), with running 잔량."""
+    ws = sh.worksheet("셀·모듈")
+    v = ws.get_all_values()
+    have, docs, bal, first, last = set(), set(), {}, {}, {}
+    for r in v[1:]:
+        r = r + [""] * 11
+        it, d, kind = r[0].strip(), _day(r[1]), r[2].strip()
+        if not it or not d:
+            continue
+        kg = _num(r[4]) or _num(r[5]) or 0
+        have.add((it, d, kind, round(kg)))
+        if r[9].strip():
+            docs.add((it, _norm_doc(r[9])))
+        if _num(r[6]) is not None:
+            bal[it] = _num(r[6])
+        first[it] = min(first.get(it, d), d)
+        last[it] = max(last.get(it, d), d)
+    # the tab was copied by hand up to its last row (shipments sometimes combined, dates and adjustments revised),
+    # so only ledger movements from the tab's last date on are compared; earlier history is left as it is
+    new = []
+    moves = [("입고", x) for x in src["in"]] + [("출고", x) for x in src["out"]]
+    for kind, x in sorted(moves, key=lambda m: (m[1]["date"], m[0] == "출고")):
+        it = x["item"]
+        if x["date"] < last.get(it, "9999") or (it, x["date"], kind, round(x["kg"])) in have \
+                or (x["doc"] and (it, _norm_doc(x["doc"])) in docs):
+            continue
+        bal[it] = bal.get(it, 0) + (x["kg"] if kind == "입고" else -x["kg"])
+        if kind == "입고":
+            desc = f"{x['origin']} · {x['detail'] or x['origin']}"
+            row = [it, x["date"], "입고", desc, f"{x['kg']:.0f}", "", f"{bal[it]:.0f}", "", "", x["doc"],
+                   f"{x['pallets']:.0f} 팔레트" if x["pallets"] else ""]
+        else:
+            desc = " · ".join(s for s in (x["desc"] or (f"{x['to']} #{x['no']}" if x["no"] else ""), x["to"], x["prod"]) if s)
+            amt = round(x["price"] * x["kg"], 2) if x["price"] else ""
+            note = " · ".join(s for s in (f"gross {x['gross']:,.0f}" if x["gross"] else "",
+                                          f"{x['pallets']:.0f} 팔레트" if x["pallets"] else "") if s)
+            row = [it, x["date"], "출고", desc, "", f"{x['kg']:.0f}", f"{bal[it]:.0f}",
+                   f"{x['price']:g}" if x["price"] else "", f"{amt:g}" if amt != "" else "", x["doc"], note]
+        new.append({**x, "kind": kind, "row": row, "no_to": kind == "출고" and not x["to"]})
+    adj = [a for a in src["adj"] if a["date"] > last.get(a["scrap"], "9999")]
+    return {"new": new, "ws": ws, "adj": adj, "last": last}
+
+
 def parse_inout(wb):
     """{'in': [...], 'out': [...], 'incomplete': [...]} from the logistics workbook (CF/JR only)."""
-    res = {"in": [], "out": [], "incomplete": [], "adj": []}
+    res = {"in": [], "out": [], "incomplete": [], "adj": [], "blank_to": [], "filled_to": []}
     for code, scrap in SCRAP.items():
         hdr, rows = _table(wb[f"{code} 입고"], "하역일")
         c_org, c_kg, c_tb, c_sz, c_day = (_col(hdr, "출발지"), _col(hdr, "SK 기준 중량 (kg)", "중량(kg) SK기준", "중량*"),
@@ -137,12 +243,22 @@ def parse_inout(wb):
         c_sz = _col(hdr, "SZ Form") if "SZ Form" in hdr else _col(hdr, "서류번호")
         c_doc2 = _col(hdr, "서류번호") if "SZ Form" in hdr and "서류번호" in hdr else None
         c_prod = _col(hdr, "제품") if "제품" in hdr else None
+        ledger = _ledger_desc(wb, f"{code} 재고원장")
         for r in rows:
             d, kg, to = _day(r[c_day]), _num(r[c_kg]), str(r[c_to] or "").strip()
             if d and kg and (any(str(x or "").strip() == "+" for x in r[:4])
                              or (c_prod is not None and str(r[c_prod] or "").strip() == "재고조정")):
                 res["adj"].append({"scrap": scrap, "date": d, "delta": -kg, "src": f"{code} 출고"})  # ledger decrease
                 continue
+            if d and kg and kg > 0 and to in ("", "None") and str(r[c_sz] or "").strip() not in ("", "None"):
+                # a real dispatch whose 출고처 cell was left blank (2026-12-02 '성일 45항차'): the stock ledger sheet
+                # still names it, so the destination is taken from there; anything else is reported, not guessed
+                to = _to_from_ledger(ledger.get(d, []))
+                if not to:
+                    res["blank_to"].append({"scrap": scrap, "date": d, "kg": kg, "doc": str(r[c_sz] or "").strip(),
+                                            "ledger": ledger.get(d, [])})
+                    continue
+                res["filled_to"].append({"scrap": scrap, "date": d, "kg": kg, "to": to, "ledger": ledger.get(d, [])})
             if not d or not to or to == "None" or re.fullmatch(r"[\d+]+", to):
                 continue      # subtotal rows of the ledger
             docs = [str(r[c_sz] or "").strip()] + ([str(r[c_doc2] or "").strip()] if c_doc2 is not None else [])
@@ -573,6 +689,16 @@ def szamla_pdfs(m, sh, days, png_dir):
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────
+def _mark_done(m, kind, mail, write, replies=False):
+    """With --write: routine mails of this kind up to the one just processed are marked read (user 2026-12-03)."""
+    if not (write and mail):
+        return
+    hits = MI.unread_of_kind(m, kind, mail[0], replies)
+    if hits:
+        MI.mark_read(m, "inbox", [u for u, _ in hits])
+        print(f"  -> 읽음 처리 {len(hits)}통: " + ", ".join(s for _, s in hits))
+
+
 def run(kinds, write, days, opts=None):
     m, user = MI.connect()
     sh = _sheet()
@@ -586,7 +712,14 @@ def run(kinds, write, days, opts=None):
         if wb is not None:
             print(f"\n[입출고] {mail[3]} ({mail[2]}, {mail[1][:22]}) 첨부 {fn}")
             src = parse_inout(wb)
+            cm = parse_cellmod(wb)
+            pc = plan_cellmod(cm, sh)
+            src["adj"] += pc["adj"]          # cell/module adjustments after the tab's last date -> 재고조정 tab
             p = plan_inout(src, sh)
+            for it in src["filled_to"]:
+                print(f"  ! 출고처 칸이 빈 출고: {it['scrap']} {it['date']} {it['kg']:,.0f}kg → 재고원장 '{', '.join(it['ledger'])}' 기준 {it['to']}로 봄")
+            for it in src["blank_to"]:
+                print(f"  ? 출고처 칸이 빈 출고(쓰지 않음): {it['scrap']} {it['date']} {it['kg']:,.0f}kg {it['doc']} 재고원장 {it['ledger']}")
             for it in p["new_in"]:
                 print(f"  + 입고 {it['row']}" + ("  <- 임시 단가" if it["temp"] else "") + ("  <- 단가 없음(쓰지 않음)" if it["price"] is None else ""))
             for it in p["new_out"]:
@@ -607,8 +740,15 @@ def run(kinds, write, days, opts=None):
                 print(f"  -> 재고조정 {len(pa['new'])}행 추가함")
             for it in [x for x in src["incomplete"] if x["date"] >= "2026-10-01"]:
                 print(f"  ! 원본 중량 비어 있음(쓰지 않음): {it['scrap']} {it['date']} {it['doc']}")
-            if not (p["new_in"] or p["new_out"]):
+            for it in pc["new"]:
+                print(f"  + 셀·모듈 {it['row']}" + ("  <- 출고처 불명(쓰지 않음)" if it["no_to"] else ""))
+            ok_cm = [it["row"] for it in pc["new"] if not it["no_to"]]
+            if write and ok_cm:
+                pc["ws"].append_rows(ok_cm, value_input_option="USER_ENTERED")
+                print(f"  -> 셀·모듈 {len(ok_cm)}행 추가함")
+            if not (p["new_in"] or p["new_out"] or pc["new"]):
                 print("  새 행 없음")
+            _mark_done(m, "inout", mail, write)
             if write and (p["new_in"] or p["new_out"]):
                 ok_in = [it["row"] for it in p["new_in"] if it["price"] is not None]
                 if ok_in:
@@ -652,6 +792,7 @@ def run(kinds, write, days, opts=None):
                         p["ws"].append_rows([ch["row"]], value_input_option="USER_ENTERED"); n += 1
                 if n:
                     print(f"  -> 생산 {n}행 반영함")
+            _mark_done(m, "tolling", mail, write, replies=True)   # 성일 replies in the same thread each time
     if "tgl" in kinds:
         mail, fn, wb, _skip = _latest_with_xlsx(m, "tgl", days)
         for s in _skip:
@@ -662,6 +803,7 @@ def run(kinds, write, days, opts=None):
             print(f"\n[TGL 리포트] {mail[3]} ({mail[1][:22]}) 첨부 {fn} — 보고만")
             lines = report_tgl(parse_tgl(wb), sh)
             print("\n".join("  " + x for x in lines) if lines else "  시트와 차이 없음")
+            _mark_done(m, "tgl", mail, write)
     if "szamla" in kinds and "export" not in kinds:
         print("\n[TGL szamla] — 보고만 (PDF 금액은 직접 확인)")
         lines = report_szamla(m, sh, days)
