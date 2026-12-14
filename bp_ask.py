@@ -12,7 +12,7 @@ here and nothing is written anywhere.
     python bp_ask.py ships [--buyer EcoPro] [--status provisional]
     python bp_ask.py pnl [--by month|quarter|buyer|hbl|processor|scrap] [--year 2026] [--buyer ...] [--product ...]
     python bp_ask.py stock
-    python bp_ask.py feed [--product BP --product-kg 300000 --conv 82.18]
+    python bp_ask.py feed [--product BP --product-kg 300000 --conv 82.18] [--hold [--asof 2026-12-14]]
                                # JSON for the BP/BM price calculator: stock, monthly EUR/USD, half-year margins,
                                # and with --product-kg the FIFO raw cost and storage of the next lot
     python bp_ask.py tolling [--year 2026]
@@ -224,8 +224,14 @@ def cmd_feed(cfg, a):
         if sc:
             lot = {"product": a.product or "BP", "product_kg": a.product_kg, "conv": a.conv,
                    **F["_next_lot_cost"](cfg, sc["id"], a.product_kg / (a.conv / 100))}
+    # lot-level stock for the holding-cost / break-even panel (active scrap types of the product, or all)
+    hold = None
+    if a.hold:
+        hold = [{"name": sc["name"], "product": F["_sc_product"](sc), **F["_hold_lots"](cfg, sc["id"], a.asof)}
+                for sc in cfg["scrap_types"]
+                if sc.get("active") and (not a.product or F["_sc_product"](sc) == a.product)]
     print(json.dumps({"rev": m.get("rev"), "saved_at": m.get("saved_at"), "stock": stock, "eur_usd": fx, "halves": hs,
-                      "lot": lot}, ensure_ascii=False))
+                      "lot": lot, "hold": hold}, ensure_ascii=False))
 
 
 def cmd_tolling(cfg, a):
@@ -396,6 +402,7 @@ def build_parser():
     sp.add_parser("stock")
     s = sp.add_parser("feed"); s.add_argument("--product", choices=["BP", "BM"])
     s.add_argument("--product-kg", type=float); s.add_argument("--conv", type=float)
+    s.add_argument("--hold", action="store_true"); s.add_argument("--asof")
     s = sp.add_parser("tolling"); s.add_argument("--year", type=int)
     s = sp.add_parser("syncpreview"); s.add_argument("--year", type=int, default=F["_today"]().year); s.add_argument("--log", action="store_true")
     return p

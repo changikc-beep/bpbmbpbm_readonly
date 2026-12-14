@@ -1109,8 +1109,17 @@ def _cfg_fingerprint(c):
         json.dumps(c, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
 
-@st.cache_data(show_spinner=False, hash_funcs={dict: _cfg_fingerprint})
 def _fifo_lot_trace(cfg, scrap_id, pool_out=None):
+    """Cached FIFO trace; see _fifo_lot_trace_core. pool_out is filled from the cached result
+    (st.cache_data stores only return values, so a side-effect list would stay empty on a cache hit)."""
+    bl_result, all_events, lot_q, pool = _fifo_lot_trace_core(cfg, scrap_id)
+    if pool_out is not None:
+        pool_out.extend(pool)
+    return bl_result, all_events, lot_q
+
+
+@st.cache_data(show_spinner=False, hash_funcs={dict: _cfg_fingerprint})
+def _fifo_lot_trace_core(cfg, scrap_id):
     """2단계 FIFO Lot 추적.
 
     Level 1  입고 Lot 큐 → 전체 출고 이벤트(임가공 출고 + 직접판매) — 날짜순
@@ -1129,7 +1138,7 @@ def _fifo_lot_trace(cfg, scrap_id, pool_out=None):
     inv = cfg.get("raw_material_inventory", {}).get(scrap_id, {})
     op  = inv.get("opening")
     if not op or not float(op.get("quantity_kg") or 0):
-        return {}, [], []
+        return {}, [], [], []
 
     # ── Lot 큐 구성 (FIFO = 입고일 오름차순) ─────────────────────────────────
     op_date = (op.get("date") or "")[:10]
@@ -1386,10 +1395,9 @@ def _fifo_lot_trace(cfg, scrap_id, pool_out=None):
                     bl_result[sid]["lots"][k].get("storage_days_wsum", 0.0) + v.get("storage_days_wsum", 0.0))
         bl_result[sid]["storage_cost"] += sum(v.get("storage_cost", 0.0) for v in bl_lots.values())
 
-    if pool_out is not None:
-        pool_out.extend(sorted((de for dq in dq_by_proc.values() for de in dq if de["lot_q_remain"]),
-                               key=lambda d: d["date"]))
-    return bl_result, all_events, lot_q   # lot_q: 미소진 잔량
+    pool = sorted((de for dq in dq_by_proc.values() for de in dq if de["lot_q_remain"]),
+                  key=lambda d: d["date"])
+    return bl_result, all_events, lot_q, pool   # lot_q: 미소진 잔량, pool: 임가공사 보유 원료
 
 
 def _lot_storage_start(lot_date):
@@ -1454,6 +1462,73 @@ def _next_lot_cost(cfg, scrap_id, input_kg, start=None, per_day=30000.0):
             "wh_days": r(w_dsum / w_kg, 1) if w_kg else None, "from": first, "to": last, "per_day": per_day,
             "short_kg": r(max(0.0, need), 1), "eur_usd": eur, "storage_rate_eur": srate,
             "raw": r(raw), "raw_per_input": r(raw / input_kg, 6) if input_kg else None, "stor": r(stor)}
+
+
+def _hold_lots(cfg, scrap_id, asof=None):
+    """Lot-level stock for the holding-cost / break-even panel of the price calculator (read-only).
+
+    wh   : warehouse lots still unused (FIFO), with ton bags and storage accrued from receipt to `asof`.
+    pool : raw already dispatched to processors but not yet linked to a shipped batch, per receipt lot and
+           dispatch. Its storage ran from receipt to dispatch (sunk). Oldest dispatches are assumed to be
+           in finished goods first (stage 'fg'), the newest `proc_kg` still raw at the processor (stage 'proc').
+    The calculator recomputes additional storage itself from bags, dates, rate and FX, so the user can change them.
+    """
+    asof = asof or _today().isoformat()
+    pool = []
+    _, _, wh = _fifo_lot_trace(cfg, scrap_id, pool_out=pool)
+    srate = _storage_rate_eur(cfg, scrap_id)
+    eur = _get_eur_usd(cfg)
+    days = lambda a, b: max(0, (datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days) if a and b else 0
+    r = lambda x, n=2: round(x, n)
+
+    wh_rows = []
+    for l in wh:
+        q = float(l.get("remain") or 0)
+        if q <= 1e-3:
+            continue
+        bags = q / (l.get("kg_per_bag") or 510.0)
+        start = _lot_storage_start(l.get("date"))
+        n = days(start, asof)
+        wh_rows.append({"label": l.get("label"), "date": (l.get("date") or "")[:10], "kg": r(q, 1),
+                        "unit_cost": l.get("unit_cost") or 0.0, "bags": r(bags, 2), "days": n,
+                        "stor_accrued": r(bags * n * srate * eur)})
+
+    proc_kg = _at_processor_raw_kg(cfg, scrap_id)
+    pool_rows = []
+    for de in pool:
+        for lr in de["lot_q_remain"]:
+            q = float(lr.get("remain") or 0)
+            if q <= 1e-3:
+                continue
+            bags = q / (lr.get("kg_per_bag") or 510.0)
+            n = days(_lot_storage_start(lr.get("lot_date")), de["date"])
+            pool_rows.append({"label": lr.get("lot_label"), "date": (lr.get("lot_date") or "")[:10],
+                              "dispatch": de["date"], "processor": de.get("processor_id"), "kg": r(q, 1),
+                              "unit_cost": lr.get("unit_cost") or 0.0, "days": n,
+                              "stor_sunk": r(bags * n * srate * _get_eur_usd(cfg, de["date"][:7]))})
+    # newest proc_kg of the pool is still raw at the processor; the older rest is assumed to be in finished goods
+    left = proc_kg
+    for p in reversed(pool_rows):
+        take = min(p["kg"], max(0.0, left))
+        left -= take
+        p["proc_kg"] = r(take, 1)
+        p["fg_kg"] = r(p["kg"] - take, 1)
+
+    # tolling fee and export cost per kg of product from this year's batches of the scrap type (all years if none)
+    rows = [x for x in _batch_pnl_rows(cfg, _pnl_context(cfg)) if x["scrap_id"] == scrap_id and x["out"] > 0]
+    yr = [x for x in rows if x["month"][:4] == asof[:4]] or rows
+    out = sum(x["out"] for x in yr)
+    inp = sum(x["inp"] for x in yr)
+    pid = max(_prod_combos(cfg), key=lambda k: _prod_sum(cfg, k[0], k[1], "input_kg") if k[1] == scrap_id else -1,
+              default=(None, None))
+    rec = _prod_recovery(cfg, pid[0], scrap_id) if pid[1] == scrap_id else None
+    return {"scrap": scrap_id, "asof": asof, "eur_usd": eur, "storage_rate_eur": srate,
+            "wh": wh_rows, "pool": pool_rows, "proc_kg": r(proc_kg, 1),
+            "fg_kg": r(_finished_goods_kg(cfg, scrap_id), 1),
+            "conv": r(rec * 100, 2) if rec else (r(out / inp * 100, 2) if inp else None),
+            "fee_kg": r(sum(x["pf"] for x in yr) / out, 4) if out else None,
+            "exp_kg": r(sum(x["eu"] for x in yr) / out, 4) if out else None,
+            "basis_batches": len(yr), "basis_out_kg": r(out, 1)}
 
 
 def _get_contract_for_shipment(cfg, ship_id):

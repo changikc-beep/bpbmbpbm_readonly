@@ -148,13 +148,16 @@ def stock() -> str:
 
 @mcp.tool
 def calculator_feed(product: Optional[Literal["BP", "BM"]] = None, product_kg: Optional[float] = None,
-                    conv: Optional[float] = None) -> str:
+                    conv: Optional[float] = None, hold: bool = False, asof: Optional[str] = None) -> str:
     """BP/BM 단가 계산기용 JSON: 스크랩별 창고·임가공사·완제품 재고(kg), 월별 EUR/USD 환율,
     반기별(YYYY-H1/H2) 제품별·전체 실질 손익과 제품 kg당 마진(판관비 제외).
-    product_kg(건조 제품 kg)와 conv(전환율 %)를 주면 다음 물량의 FIFO 원료비·창고 보관비 추정(lot)도 담는다."""
+    product_kg(건조 제품 kg)와 conv(전환율 %)를 주면 다음 물량의 FIFO 원료비·창고 보관비 추정(lot)도 담는다.
+    hold=True면 보유 BEP용 lot 명세(hold)를 담는다: 창고 lot별 kg·단가·톤백·asof까지 기발생 보관비, 임가공사 출고분 lot
+    (완제품/임가공사 보유 구분, 출고까지 보관비), 보관 요율·환율, 전환율, 제품 kg당 임가공비·수출비 실적. asof는 YYYY-MM-DD(기본 오늘)."""
     return _run("feed", *_opt("--product", product),
                 *_opt("--product-kg", str(product_kg) if product_kg else None),
-                *_opt("--conv", str(conv) if conv else None))
+                *_opt("--conv", str(conv) if conv else None),
+                "--hold" if hold else None, *_opt("--asof", asof))
 
 
 @mcp.tool
