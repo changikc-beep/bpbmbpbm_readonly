@@ -1419,14 +1419,19 @@ def _next_lot_cost(cfg, scrap_id, input_kg, start=None, per_day=30000.0):
     srate = _storage_rate_eur(cfg, scrap_id)
     days = lambda a, b: max(0, (datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days) if a and b else 0
 
-    # processor-held raw: FIFO detail averaged, applied to the processor stock estimate
-    pq = pa = ps = 0.0
-    for de in pool:
-        for lr in de["lot_q_remain"]:
-            q, kpb = lr["remain"], lr.get("kg_per_bag") or 510.0
-            pq += q; pa += q * (lr.get("unit_cost") or 0)
-            ps += q / kpb * days(_lot_storage_start(lr.get("lot_date")), de["date"]) * srate * _get_eur_usd(cfg, de["date"][:7])
+    # processor-held raw: the pool also holds raw already turned into finished goods (oldest dispatches first),
+    # so average only the newest `proc_kg` of it, the part still raw at the processor (same split as _hold_lots)
     proc_kg = _at_processor_raw_kg(cfg, scrap_id)
+    pq = pa = ps = 0.0
+    left = proc_kg
+    for de, lr in reversed([(de, lr) for de in pool for lr in de["lot_q_remain"]]):
+        if left <= 1e-3:
+            break
+        q = min(float(lr["remain"] or 0), left)
+        left -= q
+        kpb = lr.get("kg_per_bag") or 510.0
+        pq += q; pa += q * (lr.get("unit_cost") or 0)
+        ps += q / kpb * days(_lot_storage_start(lr.get("lot_date")), de["date"]) * srate * _get_eur_usd(cfg, de["date"][:7])
     p_use = min(proc_kg, input_kg)
     p_unit, p_stor_kg = (pa / pq, ps / pq) if pq > 0 else (0.0, 0.0)
 
